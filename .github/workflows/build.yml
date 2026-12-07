@@ -1,0 +1,88 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Download OCR languages (English, Telugu, Hindi)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tessdata | Out-Null
+          foreach ($l in "eng", "tel", "hin") {
+            Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$l.traineddata" -OutFile "tessdata/$l.traineddata"
+          }
+          Get-ChildItem tessdata
+
+      - name: Run tests on Windows
+        shell: pwsh
+        run: |
+          $env:TESSDATA_PREFIX = "$PWD\tessdata"
+          python -m pytest -q -W ignore
+
+      - name: Build Patra.exe
+        run: pyinstaller patra.spec --noconfirm --clean
+
+      - name: Self-test the built app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\Patra\Patra.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content "dist\Patra\selftest-result.txt"
+          Remove-Item "dist\Patra\selftest-result.txt"
+          if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") } else { $v = "1.0.${{ github.run_number }}" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $env:PATRA_VERSION = "${{ steps.ver.outputs.version }}"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          Compress-Archive -Path "dist\Patra\*" -DestinationPath "dist\Patra-Portable-${{ steps.ver.outputs.version }}.zip"
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Patra-Windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/Patra-Setup-*.exe
+            dist/Patra-Portable-*.zip
+          retention-days: 30
+
+      - name: Publish release (tags only)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Patra-Setup-*.exe
+            dist/Patra-Portable-*.zip

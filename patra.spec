@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 datas = [("assets", "assets"), ("tessdata", "tessdata")]
 binaries = []
 hiddenimports = ["win32com.client", "pythoncom", "pywintypes"]
-for pkg in ("pyhanko", "pyhanko_certvalidator", "pdf2docx", "docx", "pptx", "openpyxl"):
+for pkg in ("pyhanko", "pyhanko_certvalidator", "pdf2docx", "docx", "pptx", "openpyxl", "qtawesome"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

@@ -1,6 +1,6 @@
 # Patra
 
-A personal Windows PDF app: read, create, edit, organize, convert, OCR, comment, compare, fill forms,
+A personal Windows PDF app with a modern light and dark interface: read, create, edit, organize, convert, OCR, comment, compare, fill forms,
 sign, protect, compress and archive PDFs. It runs entirely offline on your PC.
 
 ## Install

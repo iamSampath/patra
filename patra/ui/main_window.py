@@ -9,19 +9,20 @@ from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import (QAction, QActionGroup, QGuiApplication, QIcon, QImage, QKeySequence, QPainter,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QGuiApplication, QIcon, QImage, QKeySequence, QPainter,
                            QPixmap)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton, QSpinBox, QStyle,
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QVBoxLayout, QWidget, QStackedWidget, QFrame, QToolButton, QGridLayout, QSizePolicy)
 
 from .. import APP_NAME, __version__
 from ..core import (annotate, compare, convert, create, edit, forms, ocr, optimize, organize, security, sign,
                     standards)
 from .dialogs import SignatureDialog, TableDialog, ask
+from .theme import Theme
 from .viewer import PageView
 
 PDF_FILTER = "PDF files (*.pdf)"
@@ -29,6 +30,19 @@ OPEN_FILTER = ("All supported (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff
                "*.xps *.epub *.svg *.doc *.docx *.rtf *.odt *.xls *.xlsx *.ods *.ppt *.pptx *.odp);;"
                "PDF files (*.pdf);;All files (*)")
 MAX_UNDO = 30
+
+TOOL_ICONS = {
+    "hand": "hand-back-right-outline", "select_text": "cursor-text", "highlight": "marker",
+    "underline": "format-underline", "strikeout": "format-strikethrough-variant", "note": "note-text-outline",
+    "textbox": "comment-text-outline", "rect": "square-outline", "circle": "circle-outline",
+    "arrow": "arrow-top-right", "line": "vector-line", "ink": "draw", "stamp": "stamper", "add_text": "format-text",
+    "edit_text": "text-box-edit-outline", "add_image": "image-outline", "link": "link-variant",
+    "redact": "eye-off-outline", "signature": "signature-freehand", "digital_sign": "certificate-outline",
+    "field_text": "form-textbox", "field_checkbox": "checkbox-marked-outline", "field_dropdown": "form-dropdown",
+    "measure": "ruler",
+}
+SHAPE_TOOLS = ("rect", "circle", "arrow", "line")
+FIELD_TOOLS = ("field_text", "field_checkbox", "field_dropdown")
 
 TOOL_HINTS = {
     "hand": "Drag to scroll. Ctrl + mouse wheel zooms.",
@@ -54,6 +68,12 @@ class Cancelled(Exception):
     pass
 
 
+def _asset(name: str) -> str | None:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    p = os.path.join(base, "assets", name)
+    return p if os.path.exists(p) else None
+
+
 def _unrot_rect(page: pymupdf.Page, rect: pymupdf.Rect) -> pymupdf.Rect:
     """Viewer coordinates (what you see) -> page coordinates the PDF uses (before rotation)."""
     r = pymupdf.Rect(rect) * page.derotation_matrix
@@ -68,6 +88,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings(APP_NAME, APP_NAME)
+        self.theme = Theme()
+        self.theme.apply(QApplication.instance(), self.settings.value("theme", "system"))
         self.doc: pymupdf.Document | None = None
         self.path: str | None = None
         self.dirty = False
@@ -81,7 +103,10 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self.view = PageView(self)
-        self.setCentralWidget(self.view)
+        self.view.setBackgroundBrush(QColor(self.theme.c["canvas"]))
+        self.view.setFrameShape(QFrame.NoFrame)
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
         self.view.regionSelected.connect(self.on_region)
         self.view.pointClicked.connect(self.on_point)
         self.view.strokeFinished.connect(self.on_stroke)
@@ -93,10 +118,10 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbars()
         self._build_docks()
-        self.status = QLabel()
-        self.statusBar().addWidget(self.status, 1)
-        self.page_status = QLabel()
-        self.statusBar().addPermanentWidget(self.page_status)
+        self._build_statusbar()
+        self.welcome = self._build_welcome()
+        self.stack.addWidget(self.welcome)
+        self.stack.addWidget(self.view)
         self._update_state()
         geo = self.settings.value("geometry")
         if geo is not None:
@@ -105,8 +130,10 @@ class MainWindow(QMainWindow):
     # ================================================================ actions
     def act(self, text, slot, shortcut=None, icon=None, tip=None, checkable=False):
         a = QAction(text, self)
-        if icon is not None:
-            a.setIcon(self.style().standardIcon(icon) if isinstance(icon, QStyle.StandardPixmap) else icon)
+        if isinstance(icon, str):
+            self.theme.bind(a, icon)
+        elif icon is not None:
+            a.setIcon(icon)
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
         if tip:
@@ -131,26 +158,31 @@ class MainWindow(QMainWindow):
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
         a.setStatusTip(TOOL_HINTS.get(tool, ""))
+        a.setToolTip(f"{text}  ({a.shortcut().toString()})" if shortcut else text)
+        self.theme.bind(a, TOOL_ICONS[tool])
         self.tool_group.addAction(a)
         self.tool_actions[tool] = a
         return a
 
     def _build_actions(self):
-        S = QStyle.StandardPixmap
         A = self.act
-        self.a_open = A("&Open…", self.open_dialog, QKeySequence.Open, S.SP_DialogOpenButton)
-        self.a_save = A("&Save", self.save, QKeySequence.Save, S.SP_DialogSaveButton)
+        self.a_open = A("&Open…", self.open_dialog, QKeySequence.Open, "folder-open-outline")
+        self.a_save = A("&Save", self.save, QKeySequence.Save, "content-save-outline")
         self.a_save_as = A("Save &As…", self.save_as, QKeySequence.SaveAs)
-        self.a_close = A("&Close", self.close_doc, QKeySequence.Close)
-        self.a_print = A("&Print…", self.print_doc, QKeySequence.Print)
-        self.a_undo = A("&Undo", self.undo, QKeySequence.Undo, S.SP_ArrowBack)
-        self.a_redo = A("&Redo", self.redo, QKeySequence.Redo, S.SP_ArrowForward)
-        self.a_zoom_in = A("Zoom &In", lambda: self.view.set_zoom(self.view.zoom * 1.2), QKeySequence.ZoomIn)
-        self.a_zoom_out = A("Zoom &Out", lambda: self.view.set_zoom(self.view.zoom / 1.2), QKeySequence.ZoomOut)
-        self.a_fit_w = A("Fit &Width", self.view.fit_width, "Ctrl+2")
-        self.a_fit_p = A("Fit &Page", self.view.fit_page, "Ctrl+0")
+        self.a_close = A("&Close", self.close_doc, QKeySequence.Close, "close")
+        self.a_print = A("&Print…", self.print_doc, QKeySequence.Print, "printer-outline")
+        self.a_undo = A("&Undo", self.undo, QKeySequence.Undo, "undo")
+        self.a_redo = A("&Redo", self.redo, QKeySequence.Redo, "redo")
+        self.a_zoom_in = A("Zoom &In", lambda: self.view.set_zoom(self.view.zoom * 1.2), QKeySequence.ZoomIn, "plus")
+        self.a_zoom_out = A("Zoom &Out", lambda: self.view.set_zoom(self.view.zoom / 1.2), QKeySequence.ZoomOut,
+                            "minus")
+        self.a_fit_w = A("Fit &Width", self.view.fit_width, "Ctrl+2", "arrow-expand-horizontal")
+        self.a_fit_p = A("Fit &Page", self.view.fit_page, "Ctrl+0", "fit-to-page-outline")
         self.a_actual = A("&Actual Size", lambda: self.view.set_zoom(1.0), "Ctrl+1")
-        self.a_find = A("&Find…", lambda: (self.search.setFocus(), self.search.selectAll()), QKeySequence.Find)
+        self.a_find = A("&Find…", lambda: (self.search.setFocus(), self.search.selectAll()), QKeySequence.Find,
+                        "magnify")
+        self.a_find_prev = A("Previous match", lambda: self.find_next(-1), "Shift+F3", "chevron-up")
+        self.a_find_next = A("Next match", self.find_next, "F3", "chevron-down")
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusive(True)
         self.tool_group.triggered.connect(lambda a: self.set_tool(a.data()))
@@ -292,82 +324,127 @@ class MainWindow(QMainWindow):
         for a in (self.a_zoom_in, self.a_zoom_out, self.a_actual, self.a_fit_w, self.a_fit_p):
             m.addAction(a)
         m.addSeparator()
+        tm = m.addMenu("&Theme")
+        self.theme_group = QActionGroup(self)
+        current = self.settings.value("theme", "system")
+        for key, label in (("system", "Match Windows"), ("light", "Light"), ("dark", "Dark")):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(key == current)
+            a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
+            self.theme_group.addAction(a)
+            tm.addAction(a)
+        m.addSeparator()
         self.view_menu = m
 
         m = mb.addMenu("&Help")
         m.addAction(A("&About Patra", self.about))
 
     def _build_toolbars(self):
-        tb = QToolBar("Main")
-        tb.setObjectName("main_toolbar")
-        tb.setIconSize(QSize(18, 18))
-        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.addToolBar(tb)
-        for a in (self.a_open, self.a_save):
-            tb.addAction(a)
-        tb.addAction(self.a_print)
-        tb.addSeparator()
-        tb.addAction(self.a_undo)
-        tb.addAction(self.a_redo)
-        tb.addSeparator()
-        tb.addAction(self.a_zoom_out)
-        self.zoom_box = QComboBox()
-        self.zoom_box.setEditable(True)
-        self.zoom_box.addItems(["50%", "75%", "100%", "125%", "150%", "200%", "300%", "Fit width", "Fit page"])
-        self.zoom_box.setCurrentText("100%")
-        self.zoom_box.setFixedWidth(100)
-        self.zoom_box.activated.connect(self._zoom_box_changed)
-        self.zoom_box.lineEdit().returnPressed.connect(self._zoom_box_changed)
-        tb.addWidget(self.zoom_box)
-        tb.addAction(self.a_zoom_in)
-        tb.addSeparator()
-        self.page_spin = QSpinBox()
-        self.page_spin.setMinimum(1)
-        self.page_spin.setFixedWidth(70)
-        self.page_spin.editingFinished.connect(lambda: self.view.go_to_page(self.page_spin.value() - 1))
-        tb.addWidget(self.page_spin)
-        self.page_total = QLabel(" / 0 ")
-        tb.addWidget(self.page_total)
-
-        find = QToolBar("Find")
-        find.setObjectName("find_toolbar")
-        self.addToolBar(find)
+        # ---- Header: app identity, file actions, search, theme and panel toggles
+        hb = QToolBar("Header")
+        hb.setObjectName("header")
+        hb.setMovable(False)
+        hb.setIconSize(QSize(20, 20))
+        hb.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.addToolBar(Qt.TopToolBarArea, hb)
+        logo = QLabel()
+        logo_path = _asset("patra.png")
+        if logo_path:
+            logo.setPixmap(QPixmap(logo_path).scaled(26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        hb.addWidget(logo)
+        title = QLabel(APP_NAME)
+        title.setObjectName("appTitle")
+        hb.addWidget(title)
+        self.doc_title = QLabel("")
+        self.doc_title.setObjectName("docTitle")
+        hb.addWidget(self.doc_title)
+        hb.addSeparator()
+        open_btn = QToolButton()
+        open_btn.setDefaultAction(self.a_open)
+        open_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        open_btn.setText("Open")
+        hb.addWidget(open_btn)
+        for a in (self.a_save, self.a_print, self.a_undo, self.a_redo):
+            a.setToolTip(f"{a.text().replace('&', '').rstrip('…')}  ({a.shortcut().toString()})")
+            hb.addAction(a)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        hb.addWidget(spacer)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Find in document…")
+        self.search.setObjectName("search")
+        self.search.setPlaceholderText("Search in document   Ctrl+F")
         self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(220)
+        self.search.setFixedWidth(280)
+        self.theme.bind(self.search.addAction(self.theme.icon("magnify"), QLineEdit.LeadingPosition), "magnify")
         self.search.returnPressed.connect(lambda: self._guard(self.find_next))
         self.search.textChanged.connect(self._search_changed)
-        find.addWidget(self.search)
-        find.addAction(self.act("◀", lambda: self.find_next(-1), "Shift+F3"))
-        find.addAction(self.act("▶", self.find_next, "F3"))
+        hb.addWidget(self.search)
         self.hit_label = QLabel("")
-        find.addWidget(self.hit_label)
+        self.hit_label.setObjectName("docTitle")
+        hb.addWidget(self.hit_label)
+        hb.addAction(self.a_find_prev)
+        hb.addAction(self.a_find_next)
+        hb.addSeparator()
+        self.a_theme_toggle = self.act("Switch light/dark theme", self.toggle_theme, "Ctrl+Shift+L")
+        self._set_theme_icon()
+        hb.addAction(self.a_theme_toggle)
+        self.a_toggle_pages = self.act("Show or hide pages", lambda: self.pages_dock.setVisible(
+            not self.pages_dock.isVisible()), "F4", "dock-left")
+        self.a_toggle_panel = self.act("Show or hide side panel", lambda: self.side_dock.setVisible(
+            not self.side_dock.isVisible()), "F6", "dock-right")
+        hb.addAction(self.a_toggle_pages)
+        hb.addAction(self.a_toggle_panel)
 
-        self.addToolBarBreak()
-        tools = QToolBar("Tools")
-        tools.setObjectName("tools_toolbar")
-        tools.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.addToolBar(tools)
-        for t in ("hand", "select_text", "highlight", "note", "textbox", "ink", "add_text", "edit_text", "redact",
-                  "signature", "measure"):
-            tools.addAction(self.tool_actions[t])
-        more = QMenu(self)
-        for t in ("underline", "strikeout", "rect", "circle", "arrow", "line", "stamp", "add_image", "link",
-                  "field_text", "field_checkbox", "field_dropdown", "digital_sign"):
-            more.addAction(self.tool_actions[t])
-        more_btn = QPushButton("More tools ▾")
-        more_btn.setFlat(True)
-        more_btn.setMenu(more)
-        tools.addWidget(more_btn)
+        # ---- Tool rail: every tool as an icon, grouped
+        rail = QToolBar("Tools")
+        rail.setObjectName("rail")
+        rail.setMovable(False)
+        rail.setOrientation(Qt.Vertical)
+        rail.setIconSize(QSize(21, 21))
+        rail.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.addToolBar(Qt.LeftToolBarArea, rail)
+        T = self.tool_actions
+
+        def group_button(name, icon, tools):
+            btn = QToolButton()
+            btn.setCheckable(True)
+            btn.setToolTip(name)
+            btn.setPopupMode(QToolButton.InstantPopup)
+            self.theme.bind(btn, icon)
+            menu = QMenu(btn)
+            for t in tools:
+                menu.addAction(T[t])
+            btn.setMenu(menu)
+            rail.addWidget(btn)
+            return btn
+
+        groups = [("hand", "select_text"),
+                  ("highlight", "underline", "strikeout", "note", "textbox", "ink", "SHAPES", "stamp"),
+                  ("add_text", "edit_text", "add_image", "link"),
+                  ("FIELDS",), ("redact",), ("signature", "digital_sign"), ("measure",)]
+        for i, g in enumerate(groups):
+            if i:
+                rail.addSeparator()
+            for t in g:
+                if t == "SHAPES":
+                    self.shapes_btn = group_button("Shapes: rectangle, ellipse, arrow, line", "shape-outline",
+                                                   SHAPE_TOOLS)
+                elif t == "FIELDS":
+                    self.fields_btn = group_button("Form fields: text, checkbox, dropdown", "form-textbox",
+                                                   FIELD_TOOLS)
+                else:
+                    rail.addAction(T[t])
 
     def _build_docks(self):
         # Page thumbnails (drag to reorder, right-click for page actions)
         self.thumbs = QListWidget()
+        self.thumbs.setObjectName("thumbs")
+        self.thumbs.setFrameShape(QFrame.NoFrame)
         self.thumbs.setViewMode(QListWidget.IconMode)
         self.thumbs.setFlow(QListWidget.TopToBottom)
         self.thumbs.setWrapping(False)
         self.thumbs.setIconSize(QSize(120, 150))
+        self.thumbs.setGridSize(QSize(150, 185))
         self.thumbs.setSpacing(6)
         self.thumbs.setMovement(QListWidget.Snap)
         self.thumbs.setDragDropMode(QAbstractItemView.InternalMove)
@@ -380,9 +457,11 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("Pages", self)
         dock.setObjectName("pages_dock")
         dock.setWidget(self.thumbs)
-        dock.setMinimumWidth(170)
+        dock.setMinimumWidth(150)
+        dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
         self.view_menu.addAction(dock.toggleViewAction())
+        self.pages_dock = dock
         self._thumb_timer = QTimer(self, interval=0, timeout=self._render_thumbs)
 
         # Side panel: bookmarks, comments, form fields, signatures
@@ -436,10 +515,14 @@ class MainWindow(QMainWindow):
         self.sig_list.setWordWrap(True)
         self.side.addTab(self.sig_list, "Signatures")
 
-        sdock = QDockWidget("Panel", self)
+        sdock = QDockWidget("Details", self)
         sdock.setObjectName("side_dock")
         sdock.setWidget(self.side)
-        sdock.setMinimumWidth(280)
+        sdock.setMinimumWidth(300)
+        sdock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable)
+        self.side.setDocumentMode(True)
+        self.side.setUsesScrollButtons(False)
+        self.side.tabBar().setExpanding(False)
         self.addDockWidget(Qt.RightDockWidgetArea, sdock)
         self.view_menu.addAction(sdock.toggleViewAction())
         self.side_dock = sdock
@@ -452,6 +535,184 @@ class MainWindow(QMainWindow):
         for i in range(self.side.count()):
             if self.side.tabText(i) == tab:
                 self.side.setCurrentIndex(i)
+
+    def _build_statusbar(self):
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+        self.status = QLabel()
+        sb.addWidget(self.status, 1)
+        self.page_status = QLabel()  # kept for compatibility; page info lives in the pill
+        pill = QWidget()
+        pill.setObjectName("zoomPill")
+        h = QHBoxLayout(pill)
+        h.setContentsMargins(8, 2, 8, 2)
+        h.setSpacing(2)
+
+        def tb(action):
+            b = QToolButton()
+            b.setDefaultAction(action)
+            b.setIconSize(QSize(16, 16))
+            b.setAutoRaise(True)
+            h.addWidget(b)
+            return b
+
+        h.addWidget(QLabel("Page"))
+        self.page_spin = QSpinBox()
+        self.page_spin.setMinimum(1)
+        self.page_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self.page_spin.setAlignment(Qt.AlignRight)
+        self.page_spin.setFixedWidth(46)
+        self.page_spin.editingFinished.connect(lambda: self.view.go_to_page(self.page_spin.value() - 1))
+        h.addWidget(self.page_spin)
+        self.page_total = QLabel(" / 0 ")
+        h.addWidget(self.page_total)
+        line = QFrame()
+        line.setFrameShape(QFrame.VLine)
+        line.setFixedHeight(16)
+        h.addWidget(line)
+        tb(self.a_zoom_out)
+        self.zoom_box = QComboBox()
+        self.zoom_box.setEditable(True)
+        self.zoom_box.addItems(["50%", "75%", "100%", "125%", "150%", "200%", "300%", "Fit width", "Fit page"])
+        self.zoom_box.setCurrentText("100%")
+        self.zoom_box.setFixedWidth(92)
+        self.zoom_box.activated.connect(self._zoom_box_changed)
+        self.zoom_box.lineEdit().returnPressed.connect(self._zoom_box_changed)
+        h.addWidget(self.zoom_box)
+        tb(self.a_zoom_in)
+        tb(self.a_fit_w)
+        tb(self.a_fit_p)
+        self.zoom_pill = pill
+        sb.addPermanentWidget(pill)
+
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("welcome")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(40, 40, 40, 40)
+        col = QWidget()
+        col.setMaximumWidth(820)
+        v = QVBoxLayout(col)
+        v.setSpacing(14)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(col, 10)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(2)
+
+        head = QHBoxLayout()
+        logo = QLabel()
+        if _asset("patra.png"):
+            logo.setPixmap(QPixmap(_asset("patra.png")).scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        head.addWidget(logo)
+        tcol = QVBoxLayout()
+        t = QLabel(APP_NAME)
+        t.setObjectName("welcomeTitle")
+        sub = QLabel("Read, edit, sign and convert PDFs. Everything stays on this PC.")
+        sub.setObjectName("welcomeSub")
+        tcol.addWidget(t)
+        tcol.addWidget(sub)
+        head.addLayout(tcol)
+        head.addStretch(1)
+        v.addLayout(head)
+
+        drop = QFrame()
+        drop.setObjectName("dropZone")
+        dl = QVBoxLayout(drop)
+        dl.setContentsMargins(24, 26, 24, 26)
+        dl.setSpacing(10)
+        ic = QLabel()
+        ic.setAlignment(Qt.AlignCenter)
+        self._drop_icon = ic
+        dl.addWidget(ic)
+        msg = QLabel("Drop a PDF here, or several files to combine them")
+        msg.setAlignment(Qt.AlignCenter)
+        msg.setObjectName("welcomeSub")
+        dl.addWidget(msg)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        ob = QPushButton("  Open a file")
+        ob.setProperty("primary", True)
+        self.theme.bind(ob, "folder-open-outline", "on_accent")
+        ob.clicked.connect(lambda: self._guard(self.open_dialog))
+        btns.addWidget(ob)
+        cb = QPushButton("  Combine files")
+        self.theme.bind(cb, "file-multiple-outline")
+        cb.clicked.connect(lambda: self._guard(self.create_from_files))
+        btns.addWidget(cb)
+        btns.addStretch(1)
+        dl.addLayout(btns)
+        v.addWidget(drop)
+
+        lab = QLabel("QUICK ACTIONS")
+        lab.setObjectName("sectionLabel")
+        v.addSpacing(6)
+        v.addWidget(lab)
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        cards = [("image-multiple-outline", "Images to PDF", self.create_from_images),
+                 ("web", "Web page to PDF", self.create_from_web),
+                 ("file-document-edit-outline", "Text to PDF", self.create_from_text),
+                 ("file-compare", "Compare two PDFs", self.compare_files),
+                 ("certificate-outline", "Create my digital ID", self.create_digital_id),
+                 ("file-plus-outline", "Merge files", self.merge_files)]
+        for i, (icon, text, slot) in enumerate(cards):
+            b = QPushButton("  " + text)
+            b.setObjectName("card")
+            b.setIconSize(QSize(22, 22))
+            b.setCursor(Qt.PointingHandCursor)
+            self.theme.bind(b, icon, "accent")
+            b.clicked.connect(lambda _=False, s=slot: self._guard(s))
+            grid.addWidget(b, i // 3, i % 3)
+        v.addLayout(grid)
+
+        self.recent_label = QLabel("RECENT")
+        self.recent_label.setObjectName("sectionLabel")
+        v.addSpacing(6)
+        v.addWidget(self.recent_label)
+        self.recent_box = QVBoxLayout()
+        self.recent_box.setSpacing(2)
+        v.addLayout(self.recent_box)
+        self._refresh_welcome()
+        return page
+
+    def _refresh_welcome(self):
+        if not hasattr(self, "recent_box"):
+            return
+        self._drop_icon.setPixmap(self.theme.icon("tray-arrow-up", "accent").pixmap(40, 40))
+        while self.recent_box.count():
+            w = self.recent_box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        recent = [p for p in (self.settings.value("recent") or []) if os.path.exists(p)][:6]
+        self.recent_label.setVisible(bool(recent))
+        for p in recent:
+            b = QPushButton(f"  {os.path.basename(p)}      {os.path.dirname(p)}")
+            b.setObjectName("recent")
+            b.setIcon(self.theme.icon("file-pdf-box", "accent"))
+            b.setIconSize(QSize(20, 20))
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(p)
+            b.clicked.connect(lambda _=False, p=p: self._guard(lambda: self.open_file(p)))
+            self.recent_box.addWidget(b)
+
+    def set_theme(self, choice: str):
+        self.settings.setValue("theme", choice)
+        self.theme.apply(QApplication.instance(), choice)
+        self.view.setBackgroundBrush(QColor(self.theme.c["canvas"]))
+        self._set_theme_icon()
+        self._refresh_welcome()
+        for a in self.theme_group.actions():
+            a.setChecked(a.text() == {"system": "Match Windows", "light": "Light", "dark": "Dark"}[choice])
+
+    def toggle_theme(self):
+        self.set_theme("light" if self.theme.mode == "dark" else "dark")
+
+    def _set_theme_icon(self):
+        self.a_theme_toggle.setIcon(self.theme.icon("weather-sunny" if self.theme.mode == "dark" else
+                                                    "weather-night"))
 
     # ================================================================ document lifecycle
     def require_doc(self) -> pymupdf.Document:
@@ -663,6 +924,24 @@ class MainWindow(QMainWindow):
         has = self.doc is not None
         name = os.path.basename(self.path) if self.path else ("Untitled" if has else "")
         self.setWindowTitle(f"{'• ' if self.dirty else ''}{name} - {APP_NAME}" if has else APP_NAME)
+        self.doc_title.setText(f"/  {name}{'  •' if self.dirty else ''}" if has else "")
+        if has and self.stack.currentWidget() is not self.view:
+            self.stack.setCurrentWidget(self.view)
+            self.pages_dock.show()
+            self.side_dock.show()
+            self.resizeDocks([self.pages_dock, self.side_dock], [190, 340], Qt.Horizontal)
+        elif not has:
+            if self.stack.currentWidget() is not self.welcome:
+                self._refresh_welcome()
+                self.stack.setCurrentWidget(self.welcome)
+            self.pages_dock.hide()
+            self.side_dock.hide()
+        for a in (self.a_find_prev, self.a_find_next, self.a_zoom_in, self.a_zoom_out, self.a_fit_w,
+                  self.a_fit_p, self.a_undo if not self.undo_stack else None):
+            if a is not None:
+                a.setEnabled(has and a is not self.a_undo)
+        self.search.setEnabled(has)
+        self.zoom_pill.setVisible(has)
         n = self.doc.page_count if has else 0
         self.page_spin.setMaximum(max(1, n))
         self.page_total.setText(f" / {n} ")
@@ -671,14 +950,13 @@ class MainWindow(QMainWindow):
         for a in (self.a_save, self.a_save_as, self.a_print, self.a_close):
             a.setEnabled(has)
         if not has:
-            self.page_status.setText("Open a PDF, or drop files here.")
+            self.set_status("Open a PDF, or drop files onto the window.")
 
     def _on_page_changed(self, p):
         self.page_spin.blockSignals(True)
         self.page_spin.setValue(p + 1)
         self.page_spin.blockSignals(False)
         if self.doc:
-            self.page_status.setText(f"Page {p + 1} of {self.doc.page_count}   {round(self.view.zoom * 100)}%")
             if 0 <= p < self.thumbs.count():
                 self.thumbs.blockSignals(True)
                 self.thumbs.setCurrentRow(p)
@@ -703,6 +981,8 @@ class MainWindow(QMainWindow):
     def set_tool(self, tool: str):
         self.view.set_tool(tool)
         self.tool_actions[tool].setChecked(True)
+        self.shapes_btn.setChecked(tool in SHAPE_TOOLS)
+        self.fields_btn.setChecked(tool in FIELD_TOOLS)
         self.set_status(TOOL_HINTS.get(tool, ""))
 
     def current_page(self) -> int:
@@ -1622,6 +1902,7 @@ class MainWindow(QMainWindow):
     def _add_recent(self, path):
         rec = [p for p in (self.settings.value("recent") or []) if p != path]
         self.settings.setValue("recent", [path] + rec[:9])
+        self._refresh_welcome()
 
     def _fill_recent(self):
         self.recent_menu.clear()

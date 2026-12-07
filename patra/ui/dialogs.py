@@ -217,6 +217,7 @@ class SignatureDialog(QDialog):
             pm = QPixmap()
             pm.loadFromData(saved_png)
             lab.setPixmap(pm.scaledToHeight(90, Qt.SmoothTransformation))
+            lab.setStyleSheet("background:#ffffff; border-radius:10px; padding:8px;")
             v.addWidget(QLabel("Use your saved signature:"))
             v.addWidget(lab)
             v.addStretch()
@@ -240,7 +241,9 @@ class SignatureDialog(QDialog):
         self.name = QLineEdit()
         self.name.setPlaceholderText("Type your name")
         self.preview = QLabel()
-        self.preview.setMinimumHeight(90)
+        self.preview.setMinimumHeight(110)
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet("background:#ffffff; border-radius:10px;")  # signature "paper" in any theme
         self.name.textChanged.connect(self._update_preview)
         tv.addWidget(self.name)
         tv.addWidget(self.preview)

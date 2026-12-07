@@ -5,13 +5,11 @@ sign, protect, compress and archive PDFs. It runs entirely offline on your PC.
 
 ## Install
 
-1. Open the repo on GitHub, go to **Actions → Build Windows app**, and open the latest green run.
-2. Download the **Patra-Windows-…** artifact and unzip it.
-3. Run **Patra-Setup-….exe**. It installs for your user only and needs no admin rights. You can also use the
-   portable zip: unzip it anywhere and run `Patra.exe`.
+1. Open the repo's **Releases** page (right side of the repo's home page) and open the latest release.
+2. Download **Patra-Setup-….exe** and run it. It installs for your user only and needs no admin rights.
+   Or download the portable zip, unzip it anywhere, and run `Patra.exe`.
 
-To make a permanent download link, push a tag such as `v1.0.0`. The build then attaches the installer to a
-GitHub Release.
+Every push to `main` builds, tests and publishes a new release automatically.
 
 > Windows SmartScreen may warn the first time, because the app isn't code-signed. Choose
 > **More info → Run anyway**.
